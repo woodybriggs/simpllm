@@ -1,22 +1,30 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/woodybriggs/simpllm/internal/upstream"
 	"github.com/woodybriggs/simpllm/internal/config"
 	"github.com/woodybriggs/simpllm/internal/formats"
 )
 
+// DefaultRequestTimeout bounds one upstream request from start to the last
+// byte of its response, streamed or not.
+const DefaultRequestTimeout = 10 * time.Minute
+
 // Server is the main proxy server.
 type Server struct {
-	cfg    *config.Config
-	client *upstream.Client
-	mux    *http.ServeMux
+	cfg            *config.Config
+	client         *upstream.Client
+	mux            *http.ServeMux
+	requestTimeout time.Duration
 
 	preTranslation  MiddlewareChain
 	postCanonical   MiddlewareChain
@@ -27,12 +35,53 @@ type Server struct {
 // NewServer creates a new proxy server.
 func NewServer(cfg *config.Config) *Server {
 	s := &Server{
-		cfg:    cfg,
-		client: upstream.NewClient(),
-		mux:    http.NewServeMux(),
+		cfg:            cfg,
+		client:         upstream.NewClient(),
+		mux:            http.NewServeMux(),
+		requestTimeout: DefaultRequestTimeout,
 	}
 	s.routes()
 	return s
+}
+
+// SetRequestTimeout changes how long an upstream request may run before it is
+// cancelled and the client's connection is closed. d <= 0 means no limit.
+func (s *Server) SetRequestTimeout(d time.Duration) { s.requestTimeout = d }
+
+// upstreamContext returns the context an upstream request runs under: it ends
+// when the client goes away or when the request timeout passes.
+func (s *Server) upstreamContext(r *http.Request) (context.Context, context.CancelFunc) {
+	if s.requestTimeout <= 0 {
+		return context.WithCancel(r.Context())
+	}
+	return context.WithTimeout(r.Context(), s.requestTimeout)
+}
+
+// timedOut reports whether ctx ended because the request timeout passed.
+func timedOut(ctx context.Context) bool {
+	return errors.Is(ctx.Err(), context.DeadlineExceeded)
+}
+
+// timeoutError answers a request whose upstream call ran out of time, before
+// any of the response was sent: 504, and the connection is closed so the
+// client starts its retry on a fresh one.
+func (s *Server) timeoutError(w http.ResponseWriter, upstreamURL string) {
+	log.Printf("upstream timeout %s: no complete response after %s; closing client request", upstreamURL, s.requestTimeout)
+	w.Header().Set("Connection", "close")
+	s.error(w, http.StatusGatewayTimeout, fmt.Sprintf("upstream did not respond within %s; retry the request", s.requestTimeout))
+}
+
+// abortStream ends a streamed response whose upstream failed part-way. The
+// status line is already sent, so the only honest signal left is to drop the
+// connection: the client sees a truncated response (not a clean [DONE]) and
+// can retry. http.ErrAbortHandler makes net/http close it without a stack trace.
+func (s *Server) abortStream(upstreamURL string, uctx context.Context, err error) {
+	if timedOut(uctx) {
+		log.Printf("upstream timeout %s: stream still running after %s; closing client connection", upstreamURL, s.requestTimeout)
+	} else {
+		log.Printf("upstream stream error %s: %v; closing client connection", upstreamURL, err)
+	}
+	panic(http.ErrAbortHandler)
 }
 
 func (s *Server) UsePreTranslation(mw ...Middleware)  { s.preTranslation = append(s.preTranslation, mw...) }
@@ -49,6 +98,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/v1/systemone", s.handleSystemOne)
 	s.mux.HandleFunc("/health", s.handleHealth)
 	s.mux.HandleFunc("/v1/models", s.handleModels)
+	s.mux.HandleFunc("/v1/models/{model...}", s.handleModelDetail)
 }
 
 // statusRecorder wraps http.ResponseWriter to capture the status code.
@@ -189,6 +239,31 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": models})
 }
 
+func (s *Server) handleModelDetail(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("model")
+	m := s.cfg.FindModel(name)
+	if m == nil {
+		s.error(w, http.StatusNotFound, fmt.Sprintf("model %q not found", name))
+		return
+	}
+
+	resp := map[string]any{
+		"name": m.Name,
+	}
+	if len(m.Upstreams) > 0 {
+		resp["wire_format"] = m.Upstreams[0].WireFormat
+	}
+	if cw, ok := m.Metadata["context_window"]; ok {
+		resp["context_window"] = cw
+	}
+	if len(m.Metadata) > 0 {
+		resp["metadata"] = m.Metadata
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(resp)
+}
+
 func (s *Server) proxy(w http.ResponseWriter, r *http.Request, body []byte, model string, downstreamFormat formats.WireFormat, stream bool) {
 	m := s.cfg.FindModel(model)
 	if m == nil {
@@ -266,13 +341,20 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, body []byte, mode
 		UpstreamFmt:    ufmt,
 	}
 
+	uctx, cancel := s.upstreamContext(r)
+	defer cancel()
+
 	if stream {
-		s.proxyStream(w, r, ureq, ufmt, downstreamFormat, ctx)
+		s.proxyStream(w, uctx, ureq, ufmt, downstreamFormat, ctx)
 		return
 	}
 
-	resp, err := s.client.Do(ureq)
+	resp, err := s.client.Do(uctx, ureq)
 	if err != nil {
+		if timedOut(uctx) {
+			s.timeoutError(w, uurl)
+			return
+		}
 		log.Printf("upstream error %s: %v", uurl, err)
 		s.error(w, http.StatusBadGateway, fmt.Sprintf("upstream error: %v", err))
 		return
@@ -304,7 +386,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, body []byte, mode
 	w.Write(ctx.ResponseBody)
 }
 
-func (s *Server) proxyStream(w http.ResponseWriter, r *http.Request, ureq *upstream.Request, upstreamFmt, downstreamFmt formats.WireFormat, ctx *Context) {
+func (s *Server) proxyStream(w http.ResponseWriter, uctx context.Context, ureq *upstream.Request, upstreamFmt, downstreamFmt formats.WireFormat, ctx *Context) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -316,8 +398,12 @@ func (s *Server) proxyStream(w http.ResponseWriter, r *http.Request, ureq *upstr
 		return
 	}
 
-	body, statusCode, err := s.client.DoStreamRaw(ureq)
+	body, statusCode, err := s.client.DoStreamRaw(uctx, ureq)
 	if err != nil {
+		if timedOut(uctx) {
+			s.timeoutError(w, ureq.UpstreamURL)
+			return
+		}
 		if ue, ok := err.(*upstream.UpstreamError); ok {
 			log.Printf("upstream error %s: %s", ureq.UpstreamURL, ue.Body)
 			w.Header().Set("Content-Type", "application/json")
@@ -334,13 +420,19 @@ func (s *Server) proxyStream(w http.ResponseWriter, r *http.Request, ureq *upstr
 	w.WriteHeader(statusCode)
 
 	if len(s.streamEvent) > 0 || upstreamFmt != downstreamFmt {
-		s.translateStream(body, w, flusher, upstreamFmt, downstreamFmt, ctx)
+		err = s.translateStream(body, w, flusher, upstreamFmt, downstreamFmt, ctx)
 	} else {
-		s.passthroughStream(body, w, flusher)
+		err = s.passthroughStream(body, w, flusher)
+	}
+	if err != nil {
+		s.abortStream(ureq.UpstreamURL, uctx, err)
 	}
 }
 
-func (s *Server) translateStream(body io.Reader, w http.ResponseWriter, flusher http.Flusher, upstreamFmt, downstreamFmt formats.WireFormat, reqCtx *Context) {
+// translateStream relays body to w, translating each event. It returns the
+// upstream read error, if any, without writing the closing [DONE]: the caller
+// must then abort the response rather than end it as if it were complete.
+func (s *Server) translateStream(body io.Reader, w http.ResponseWriter, flusher http.Flusher, upstreamFmt, downstreamFmt formats.WireFormat, reqCtx *Context) error {
 	scanner := formats.NewSSEScanner(body)
 	meta := reqCtx.Metadata
 	if meta == nil {
@@ -353,8 +445,7 @@ func (s *Server) translateStream(body io.Reader, w http.ResponseWriter, flusher 
 			break
 		}
 		if err != nil {
-			log.Printf("stream read error: %v", err)
-			break
+			return err
 		}
 
 		var event *formats.StreamEvent
@@ -413,9 +504,12 @@ func (s *Server) translateStream(body io.Reader, w http.ResponseWriter, flusher 
 
 	fmt.Fprintf(w, "data: [DONE]\n\n")
 	flusher.Flush()
+	return nil
 }
 
-func (s *Server) passthroughStream(body io.Reader, w http.ResponseWriter, flusher http.Flusher) {
+// passthroughStream relays body to w unchanged; read errors are returned as
+// for translateStream.
+func (s *Server) passthroughStream(body io.Reader, w http.ResponseWriter, flusher http.Flusher) error {
 	scanner := formats.NewSSEScanner(body)
 	for {
 		eventType, data, err := scanner.Next()
@@ -423,8 +517,7 @@ func (s *Server) passthroughStream(body io.Reader, w http.ResponseWriter, flushe
 			break
 		}
 		if err != nil {
-			log.Printf("stream read error: %v", err)
-			break
+			return err
 		}
 		if eventType != "" {
 			fmt.Fprintf(w, "event: %s\n", eventType)
@@ -434,6 +527,7 @@ func (s *Server) passthroughStream(body io.Reader, w http.ResponseWriter, flushe
 	}
 	fmt.Fprintf(w, "data: [DONE]\n\n")
 	flusher.Flush()
+	return nil
 }
 
 func (s *Server) proxyPassthrough(w http.ResponseWriter, r *http.Request, body []byte, model string, format formats.WireFormat) {
@@ -461,8 +555,15 @@ func (s *Server) proxyPassthrough(w http.ResponseWriter, r *http.Request, body [
 		UpstreamFmt:    format,
 	}
 
-	resp, err := s.client.Do(ureq)
+	uctx, cancel := s.upstreamContext(r)
+	defer cancel()
+
+	resp, err := s.client.Do(uctx, ureq)
 	if err != nil {
+		if timedOut(uctx) {
+			s.timeoutError(w, uurl)
+			return
+		}
 		log.Printf("upstream error %s: %v", uurl, err)
 		s.error(w, http.StatusBadGateway, fmt.Sprintf("upstream error: %v", err))
 		return

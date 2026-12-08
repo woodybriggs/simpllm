@@ -3,12 +3,12 @@ package upstream
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/woodybriggs/simpllm/internal/config"
 	"github.com/woodybriggs/simpllm/internal/formats"
@@ -20,12 +20,12 @@ type Client struct {
 }
 
 // NewClient creates a new upstream client.
+//
+// The client has no timeout of its own: each call is bounded by the context
+// passed to it, so the caller decides the deadline and can tell a timeout
+// apart from other failures.
 func NewClient() *Client {
-	return &Client{
-		http: &http.Client{
-			Timeout: 5 * time.Minute,
-		},
-	}
+	return &Client{http: &http.Client{}}
 }
 
 // Request represents an upstream request with all necessary context.
@@ -49,8 +49,8 @@ type Response struct {
 }
 
 // Do sends a request to the upstream and returns the response.
-func (c *Client) Do(req *Request) (*Response, error) {
-	httpReq, err := http.NewRequest("POST", req.UpstreamURL, bytes.NewReader(req.Body))
+func (c *Client) Do(ctx context.Context, req *Request) (*Response, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, "POST", req.UpstreamURL, bytes.NewReader(req.Body))
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
@@ -85,8 +85,9 @@ func (c *Client) Do(req *Request) (*Response, error) {
 }
 
 // DoStreamRaw sends a streaming request and returns the raw response body.
-func (c *Client) DoStreamRaw(req *Request) (io.ReadCloser, int, error) {
-	httpReq, err := http.NewRequest("POST", req.UpstreamURL, bytes.NewReader(req.Body))
+// The returned body stays bound to ctx: once ctx ends, reads from it fail.
+func (c *Client) DoStreamRaw(ctx context.Context, req *Request) (io.ReadCloser, int, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, "POST", req.UpstreamURL, bytes.NewReader(req.Body))
 	if err != nil {
 		return nil, 0, fmt.Errorf("creating request: %w", err)
 	}
@@ -118,8 +119,8 @@ func (c *Client) DoStreamRaw(req *Request) (io.ReadCloser, int, error) {
 }
 
 // DoStream sends a streaming request to the upstream and returns a stream reader.
-func (c *Client) DoStream(req *Request) (*StreamReader, error) {
-	httpReq, err := http.NewRequest("POST", req.UpstreamURL, bytes.NewReader(req.Body))
+func (c *Client) DoStream(ctx context.Context, req *Request) (*StreamReader, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, "POST", req.UpstreamURL, bytes.NewReader(req.Body))
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}

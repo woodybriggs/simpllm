@@ -80,14 +80,22 @@ func run(configPath string, noWatch bool) error {
 	var listeners []net.Listener
 	var unixPath string
 	launchdSocket := false
+	firstLoad := true
 
 	reload := func() error {
 		// Load new config.
 		cfg, err := config.Load(configPath)
 		if err != nil {
+			// On startup there is no "current config" to fall back to —
+			// serving with a nil handler and no listeners is worse than
+			// failing loudly, so abort with the real cause.
+			if firstLoad {
+				return err
+			}
 			log.Printf("ERROR config reload failed: %v — keeping current config", err)
 			return nil
 		}
+		firstLoad = false
 
 		log.Printf("config loaded: models=%v", cfg.ModelNames())
 
@@ -139,7 +147,11 @@ func run(configPath string, noWatch bool) error {
 				srv := &http.Server{
 					Handler:           hh,
 					ReadHeaderTimeout: 10 * time.Second,
-					ReadTimeout:       5 * time.Minute,
+					// ReadTimeout's deadline stays on the connection while the
+					// handler runs, and when it passes net/http cancels the
+					// request context, which would cut the upstream call short.
+					// Keep it past the proxy's own request timeout.
+					ReadTimeout:       proxy.DefaultRequestTimeout + time.Minute,
 					WriteTimeout:      0, // no timeout for streaming
 					IdleTimeout:       120 * time.Second,
 				}

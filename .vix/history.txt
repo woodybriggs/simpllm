@@ -864,3 +864,42 @@
 
 # 2026-09-22 10:09:08.151679152 +0800 PST
 +what do you think about exposing our canonical format as another api endpoint. /simpllm/replies
+
+# 2026-10-02 17:08:31.814939053 +0800 PST
++check if simpllm is running on socket
+
+# 2026-10-02 18:23:38.141962553 +0800 PST
++check again if system is running okay. make a request to laya
+
+# 2026-10-02 18:25:17.486291057 +0800 PST
++go
+
+# 2026-10-02 18:28:28.222427457 +0800 PST
++{
+|    "model": "laya",
+|    "state": "My credit card was charged twice for the same transaction. Please issue a refund.",
+|    "questions": {
+|      "urgency": {
+|        "type": "choice",
+|        "instructions": "How urgent is this customer request?",
+|        "criteria": {
+|          "high": "Requires immediate customer support intervention",
+|          "medium": "Needs to be resolved within 24 hours",
+|          "low": "General inquiry or non-blocking issue"
+|        }
+|      },
+|      "is_bug": {
+|        "type": "noul",
+|        "instructions": "Is the customer reporting a technical software defect?"
+|      }
+|    }
+|  }
+
+# 2026-10-02 18:28:58.432477198 +0800 PST
++now triy via unix socket curl --unix-socket
+
+# 2026-10-04 18:53:40.28027175 +0800 PST
++/compact
+
+# 2026-10-04 19:21:03.234402058 +0800 PST
++I want to add a metadata field to each model for model level data such as context_window: integer and a set of endpoints GET /models - List models available and GET /models/{model_name} - get model data (name, wire_format, context_window)

@@ -31,6 +31,8 @@ type geminiPart struct {
 	FunctionResponse *geminiFunctionResponse `json:"functionResponse,omitempty"`
 	InlineData       *geminiBlob           `json:"inlineData,omitempty"`
 	FileData         *geminiFileData       `json:"fileData,omitempty"`
+	// Thought marks a text part as the model's thinking rather than its answer.
+	Thought bool `json:"thought,omitempty"`
 }
 
 type geminiFunctionCall struct {

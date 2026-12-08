@@ -54,10 +54,15 @@ func ParseOpenAIStreamChunk(data json.RawMessage) (*StreamEvent, error) {
 
 	for _, c := range chunk.Choices {
 		if c.Delta != nil {
+			// Thinking, under either field name. Text in the same chunk wins below.
+			if thinking := c.Delta.ReasoningContent + c.Delta.Reasoning; thinking != "" {
+				event.Type = StreamEventThinkingDelta
+				event.Thinking = thinking
+			}
 			// Text content — content is json.RawMessage, could be string or array.
 			if len(c.Delta.Content) > 0 && string(c.Delta.Content) != "null" {
 				var text string
-				if json.Unmarshal(c.Delta.Content, &text) == nil {
+				if json.Unmarshal(c.Delta.Content, &text) == nil && text != "" {
 					event.Type = StreamEventTextDelta
 					event.Text = text
 				}
@@ -129,6 +134,19 @@ func FormatOpenAIStreamEvent(ev *StreamEvent) string {
 				Index: 0,
 				Delta: &openAIMessage{
 					Content: content,
+				},
+			}},
+		}
+		data, _ := json.Marshal(chunk)
+		fmt.Fprintf(&sb, "data: %s\n\n", data)
+
+	case StreamEventThinkingDelta:
+		chunk := openAIStreamChunk{
+			Object: "chat.completion.chunk",
+			Choices: []openAIStreamChoice{{
+				Index: 0,
+				Delta: &openAIMessage{
+					ReasoningContent: ev.Thinking,
 				},
 			}},
 		}
@@ -259,9 +277,10 @@ func ParseAnthropicStreamEvent(eventType string, data json.RawMessage) (*StreamE
 			Type  string `json:"type"`
 			Index int    `json:"index"`
 			Delta struct {
-				Type string `json:"type"`
-				Text string `json:"text,omitempty"`
-				JSON string `json:"partial_json,omitempty"`
+				Type     string `json:"type"`
+				Text     string `json:"text,omitempty"`
+				Thinking string `json:"thinking,omitempty"`
+				JSON     string `json:"partial_json,omitempty"`
 			} `json:"delta"`
 		}
 		if err := json.Unmarshal(data, &delta); err != nil {
@@ -276,7 +295,7 @@ func ParseAnthropicStreamEvent(eventType string, data json.RawMessage) (*StreamE
 			event.InputJSON = delta.Delta.JSON
 		case "thinking_delta":
 			event.Type = StreamEventThinkingDelta
-			event.Thinking = delta.Delta.Text
+			event.Thinking = delta.Delta.Thinking
 		}
 
 	case "content_block_stop":
@@ -346,6 +365,18 @@ func FormatAnthropicStreamEvent(ev *StreamEvent) string {
 			"delta": map[string]any{
 				"type": "text_delta",
 				"text": ev.Text,
+			},
+		}
+		data, _ := json.Marshal(delta)
+		fmt.Fprintf(&sb, "event: content_block_delta\ndata: %s\n\n", data)
+
+	case StreamEventThinkingDelta:
+		delta := map[string]any{
+			"type":  "content_block_delta",
+			"index": 0,
+			"delta": map[string]any{
+				"type":     "thinking_delta",
+				"thinking": ev.Thinking,
 			},
 		}
 		data, _ := json.Marshal(delta)
@@ -427,6 +458,9 @@ func ParseGeminiStreamEvent(data json.RawMessage) (*StreamEvent, error) {
 		if c.Content != nil {
 			for _, p := range c.Content.Parts {
 				switch {
+				case p.Thought && p.Text != "":
+					event.Type = StreamEventThinkingDelta
+					event.Thinking = p.Text
 				case p.Text != "":
 					event.Type = StreamEventTextDelta
 					event.Text = p.Text
@@ -479,6 +513,9 @@ func FormatGeminiStreamEvent(ev *StreamEvent) string {
 	switch ev.Type {
 	case StreamEventTextDelta:
 		chunk.Candidates[0].Content.Parts = []geminiPart{{Text: ev.Text}}
+
+	case StreamEventThinkingDelta:
+		chunk.Candidates[0].Content.Parts = []geminiPart{{Text: ev.Thinking, Thought: true}}
 
 	case StreamEventToolUseStart:
 		chunk.Candidates[0].Content.Parts = []geminiPart{{

@@ -14,6 +14,10 @@ type ChatRequest struct {
 	TopP        *float64
 	Stream      bool
 	Tools       []Tool
+	// ReasoningEffort asks reasoning models to think before answering
+	// ("low", "medium", "high"; empty leaves the upstream default). Only
+	// OpenAI chat completions carries it upstream for now.
+	ReasoningEffort string
 }
 
 // ChatResponse is the canonical response format.

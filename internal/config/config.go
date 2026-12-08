@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"strings"
@@ -28,6 +30,7 @@ type ModelConfig struct {
 	Name      string            `yaml:"name"`               // virtual model name (what agents send)
 	Upstreams []UpstreamRef     `yaml:"upstreams"`          // one or more upstreams
 	Rewrite   map[string]string `yaml:"rewrite,omitempty"`  // model name rewrite per upstream
+	Metadata  map[string]any    `yaml:"metadata,omitempty"` // model-level data (e.g. context_window)
 }
 
 // AuthConfig defines optional auth for incoming requests.
@@ -46,6 +49,10 @@ type AuthConfig struct {
 //  2. ./.simpllm/config.yaml         (local, merged on top)
 //
 // If an explicit path is given (via -config), it is loaded alone without merging.
+//
+// A file that is absent is skipped. A file that exists but cannot be used
+// (unreadable, malformed YAML, unresolvable $ref, invalid models) is returned
+// as an error — it is never silently replaced by an empty config.
 func Load(explicitPath string) (*Config, error) {
 	if explicitPath != "" {
 		return Parse(explicitPath)
@@ -57,24 +64,40 @@ func Load(explicitPath string) (*Config, error) {
 	globalCfg, globalErr := loadIfExists(global)
 	localCfg, localErr := loadIfExists(local)
 
-	if globalErr != nil && localErr != nil {
-		// Neither exists — fall back to defaults.
+	// Missing files are fine — that config layer simply doesn't exist.
+	// Anything else (permissions, YAML, $ref/keyring) must surface.
+	if globalErr != nil && !isNotExist(globalErr) {
+		return nil, fmt.Errorf("loading config %s: %w", global, globalErr)
+	}
+	if localErr != nil && !isNotExist(localErr) {
+		return nil, fmt.Errorf("loading config %s: %w", local, localErr)
+	}
+
+	switch {
+	case globalErr != nil && localErr != nil:
+		// Neither file exists — fall back to defaults, but say so loudly:
+		// an empty config means zero models are served.
+		log.Printf("WARNING: no config file found (looked for %s and %s); serving 0 models", global, local)
 		return defaultConfig(), nil
-	}
-	if globalErr != nil {
-		// Only local exists.
-		return localCfg, nil
-	}
-	if localErr != nil {
-		// Only global exists.
-		return globalCfg, nil
+	case globalErr != nil:
+		log.Printf("config: using %s", local)
+		return localCfg, localCfg.validate()
+	case localErr != nil:
+		log.Printf("config: using %s", global)
+		return globalCfg, globalCfg.validate()
 	}
 
 	// Both exist — merge local on top of global.
 	globalCfg.Merge(localCfg)
 
 	log.Printf("config: merged %s + %s", global, local)
-	return globalCfg, nil
+	return globalCfg, globalCfg.validate()
+}
+
+// isNotExist reports whether err is a "file not found" error (or an empty path,
+// which os.UserHomeDir can produce when HOME is unset).
+func isNotExist(err error) bool {
+	return err != nil && errors.Is(err, fs.ErrNotExist)
 }
 
 // Parse loads a config from a single YAML file, resolves secret refs, and validates.

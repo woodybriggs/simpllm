@@ -22,6 +22,8 @@ type openAIChatRequest struct {
 	TopP        *float64          `json:"top_p,omitempty"`
 	Stream      bool              `json:"stream,omitempty"`
 	Tools       []openAITool      `json:"tools,omitempty"`
+
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 // openAIMessage is an OpenAI message (used in both request and response).
@@ -30,6 +32,13 @@ type openAIMessage struct {
 	Content    json.RawMessage `json:"content"`
 	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string          `json:"tool_call_id,omitempty"`
+
+	// ReasoningContent carries a model's thinking in streamed deltas: the
+	// field llama.cpp, DeepSeek and most OpenAI-compatible servers use.
+	// Reasoning is the name some others (OpenRouter, vLLM) use; it is read
+	// but never written.
+	ReasoningContent string `json:"reasoning_content,omitempty"`
+	Reasoning        string `json:"reasoning,omitempty"`
 }
 
 // openAITool is an OpenAI tool definition.
@@ -71,6 +80,8 @@ func ParseOpenAIChat(body []byte) (*ChatRequest, error) {
 		Temperature: ocr.Temperature,
 		TopP:        ocr.TopP,
 		Stream:      ocr.Stream,
+
+		ReasoningEffort: ocr.ReasoningEffort,
 	}
 
 	// Parse messages.
@@ -98,6 +109,23 @@ func ParseOpenAIChat(body []byte) (*ChatRequest, error) {
 		// Extract system messages.
 		if m.Role == "system" {
 			req.System = append(req.System, msg.Content...)
+			continue
+		}
+
+		// Tool results become a tool_result block keyed by tool_call_id, on a
+		// user message, matching the canonical form the other parsers produce.
+		if m.Role == "tool" {
+			var text []string
+			for _, c := range msg.Content {
+				text = append(text, c.Text)
+			}
+			msg.Role = "user"
+			msg.Content = []ContentBlock{{
+				Type: "tool_result",
+				ID:   m.ToolCallID,
+				Text: joinText(text),
+			}}
+			req.Messages = append(req.Messages, msg)
 			continue
 		}
 
@@ -141,6 +169,8 @@ func FormatOpenAIChatRequest(req *ChatRequest) []byte {
 		Temperature: req.Temperature,
 		TopP:        req.TopP,
 		Stream:      req.Stream,
+
+		ReasoningEffort: req.ReasoningEffort,
 	}
 
 	// Add system message.
